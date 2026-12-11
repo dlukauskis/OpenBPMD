@@ -1,11 +1,15 @@
-"""
-OpenBPMD
+"""OpenBPMD: Open-source Binding Pose Metadynamics with OpenMM."""
 
-An open-source Python module for running Binding Pose Metadynamics with OpenMM.
-
-Dominykas Lukauskis
-"""
+from __future__ import annotations
 
 __version__ = "1.0.1"
 
-from openbpmd import analysis, simulation
+from openbpmd import analysis, plotting, simulation, workflow
+
+__all__ = [
+    "__version__",
+    "analysis",
+    "plotting",
+    "simulation",
+    "workflow",
+]

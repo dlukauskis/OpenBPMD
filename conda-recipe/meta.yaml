@@ -1,42 +1,50 @@
-package :
+package:
   name: openbpmd
   version: 1.0.1
 
-source: 
-path: ..
+source:
+  path: ..
 
 build:
   number: 0
   noarch: python
-  script:
-    - mkdir -p $PREFIX/site-packages
-    - cp -r $RECIPE_DIR/../openbpmd $PREFIX/site-packages/openbpmd
-    - cp $RECIPE_DIR/../openbpmd.py $PREFIX/site-packages/openbpmd/openbpmd.py
-
-post-link:
-  commands:
-    - conda env config vars set OPENBPMD=$CONDA_PREFIX/lib/python3.11/site-packages/openbpmd -n tmp
-
-run:
-  env:
-    OPENBPMD: $PREFIX/site-packages/openbpmd/
+  script: {{ PYTHON }} -m pip install . --no-deps --no-build-isolation -vv
+  entry_points:
+    - openbpmd = openbpmd.cli:main
+    - openbpmd-analyze = openbpmd.cli:analyze_main
 
 requirements:
-  build:
-    - python>=3.5
-    - pytest
+  host:
+    - python >=3.9
+    - pip
+    - setuptools >=64
+    - wheel
   run:
-    - openmm>=7.4.0
-    - mdanalysis
+    - python >=3.9
+    - openmm >=7.4.0
+    - mdanalysis >=2.0
     - mdtraj
     - parmed
+    - numpy
+    - pandas
+    - matplotlib-base
 
 test:
+  imports:
+    - openbpmd
+    - openbpmd.simulation
+    - openbpmd.analysis
+    - openbpmd.plotting
+    - openbpmd.workflow
+    - openbpmd.cli
   requires:
     - pytest
+  commands:
+    - openbpmd --help
+    - openbpmd-analyze --help
 
 about:
   home: https://github.com/dlukauskis/OpenBPMD
-    #home: https://github.com/Gervasiolab/OpenBPMD
   summary: An open-source Python module for running Binding Pose Metadynamics with OpenMM.
   license: MIT
+  license_file: LICENSE

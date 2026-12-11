@@ -1,149 +1,153 @@
-import os
-import glob
-import matplotlib.pyplot as plt
+"""Trajectory scoring and result aggregation for OpenBPMD."""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+
 import MDAnalysis as mda
-from MDAnalysis.analysis import rms, contacts
 import numpy as np
 import pandas as pd
+from MDAnalysis.analysis import contacts, rms
+from numpy.typing import NDArray
 
-def collect_results(in_dir, out_dir):
-    """A function that collects the time-resolved BPM results,
-    takes the scores from the final fifth of the simulation (e.g., the last
-    2 ns of a 10 ns run), averages them and writes that average as the final
-    score for a given pose.
+logger = logging.getLogger(__name__)
 
-    Writes a 'results.csv' file in 'out_dir' directory.
-
-    Parameters
-    ----------
-    in_dir : str
-        Directory with 'rep_*' directories.
-    out_dir : str
-        Directory where the 'results.csv' file will be written
-    """
-    compList = []
-    contactList = []
-    poseList = []
-    # find how many repeats have been run
-    glob_str = os.path.join(in_dir,'rep_*')
-    nreps = len(glob.glob(glob_str))
-    for idx in range(0, nreps):
-        f = os.path.join(in_dir,f'rep_{idx}','bpm_results.csv')
-        df = pd.read_csv(f)
-        # Take the final fifth (last 20%) of the trajectory
-        final_fifth = max(1, round(len(df['CompScore'].values) / 5))
-        compList.append(df['CompScore'].values[-final_fifth:])
-        contactList.append(df['ContactScore'].values[-final_fifth:])
-        poseList.append(df['PoseScore'].values[-final_fifth:])
-
-    comp_vals = np.concatenate(compList)
-    pose_vals = np.concatenate(poseList)
-    contact_vals = np.concatenate(contactList)
-
-    # Get the means of the final fifth
-    meanCompScore = np.mean(comp_vals)
-    meanPoseScore = np.mean(pose_vals)
-    meanContact = np.mean(contact_vals)
-    # Get the standard deviation of the final fifth
-    meanCompScore_std = np.std(comp_vals)
-    meanPoseScore_std = np.std(pose_vals)
-    meanContact_std = np.std(contact_vals)
-    # Format it the Pandas way
-    d = {'CompScore': [meanCompScore], 'CompScoreSD': [meanCompScore_std],
-         'PoseScore': [meanPoseScore], 'PoseScoreSD': [meanPoseScore_std],
-         'ContactScore': [meanContact], 'ContactScoreSD': [meanContact_std]}
-
-    results_df = pd.DataFrame(data=d)
-    results_df = results_df.round(3)
-    results_df.to_csv(os.path.join(out_dir,'results.csv'), index=False)
+BPM_RESULTS_FILENAME = "bpm_results.csv"
+SUMMARY_RESULTS_FILENAME = "results.csv"
+_REP_DIR_PATTERN = re.compile(r"^rep_(\d+)$")
 
 
-def single_rep_plot(bpm_results_f, sim_time=10):
-    """
-    A function that plots the OpenBPMD scores from one repeat.
-    
-    Parameters
-    ----------
-    bpm_results_f : str
-        Path to the 'bpm_results.csv' file from one OpenBPMD simulation.
-    sim_time : float, optional
-        Total simulation length in ns for the x-axis (default: 10).
-    """
-    parts = os.path.normpath(bpm_results_f).split(os.sep)
-    rep_id = parts[-2] if len(parts) >= 2 else ''
-    pose_name = parts[-3] if len(parts) >= 3 else ''
-    df = pd.read_csv(bpm_results_f)
-    time_sequence = np.linspace(0, sim_time, df.shape[0])
-    
-    fig, (ax1, ax2, ax3) = plt.subplots(nrows=1, ncols=3,
-                                        figsize = (13, 4))
-    fig.suptitle(f'Results for {pose_name}, {rep_id}')
-    
-    ax1.set_title('CompScore')
-    ax1.plot(time_sequence, df['CompScore'], color='blue')
-    ax1.set_xlabel('time(ns)')
-    ax1.set_ylabel('CompScore')
-    ax1.set_ylim(-6,6)
-
-    ax2.set_title('PoseScore')
-    ax2.plot(time_sequence, df['PoseScore'],color='darkorange')
-    ax2.set_xlabel('time(ns)')
-    ax2.set_ylabel('PoseScore')
-    ax2.set_ylim(0,5)
-
-    ax3.set_title('ContactScore')
-    ax3.plot(time_sequence, df['ContactScore'],color='green')
-    ax3.set_xlabel('time(ns)')
-    ax3.set_ylabel('ContactScore')
-    ax3.set_ylim(-0.1,1.1)
-    
-    plt.tight_layout()
-    plt.show()
-
-    return None
+def _require_file(path: str | Path, label: str) -> Path:
+    """Validate that a required file exists and return its Path."""
+    resolved = Path(path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"{label} not found: '{resolved}'")
+    return resolved
 
 
-def get_contact_score(structure_file, trajectory_file, lig_resname):
-    """A function the gets the ContactScore from an OpenBPMD trajectory.
+def find_replica_dirs(in_dir: str | Path) -> list[Path]:
+    """Find ``rep_*`` subdirectories inside ``in_dir``, sorted numerically by index.
 
     Parameters
     ----------
-    structure_file : str
-        The name of the centred equilibrated system PDB file that
-        was used to start the OpenBPMD simulation.
-    trajectory_file : str
-        The name of the OpenBPMD trajectory file.
-    lig_resname : str
-        Residue name of the ligand that was biased.
+    in_dir : str or Path
+        Directory containing ``rep_<idx>`` subdirectories.
 
     Returns
     -------
-    contact_scores : np.array
-        ContactScore for every frame of the trajectory.
+    list of Path
+        Replica directories ordered by integer replica index.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``in_dir`` does not exist or contains no ``rep_*`` directories.
     """
-    u = mda.Universe(structure_file, trajectory_file)
+    base = Path(in_dir)
+    if not base.is_dir():
+        raise FileNotFoundError(f"Run directory not found: '{base}'")
+
+    matched: list[tuple[int, Path]] = []
+    other: list[Path] = []
+    for entry in base.iterdir():
+        if entry.is_dir() and entry.name.startswith("rep_"):
+            m = _REP_DIR_PATTERN.match(entry.name)
+            if m:
+                matched.append((int(m.group(1)), entry))
+            else:
+                other.append(entry)
+
+    rep_dirs = [p for _, p in sorted(matched, key=lambda item: item[0])] + sorted(other)
+    if not rep_dirs:
+        raise FileNotFoundError(f"No rep_* directories found in '{base}'")
+    return rep_dirs
+
+
+def compute_comp_score(
+    pose_scores: NDArray[np.floating],
+    contact_scores: NDArray[np.floating],
+) -> NDArray[np.floating]:
+    """Compute per-frame composite BPMD score (``PoseScore - 5 * ContactScore``).
+
+    Parameters
+    ----------
+    pose_scores : ndarray
+        Per-frame ligand heavy-atom RMSD values in Angstroms.
+    contact_scores : ndarray
+        Per-frame normalized contact persistence scores in ``[0, 1]``.
+
+    Returns
+    -------
+    ndarray
+        Per-frame composite scores.
+    """
+    pose_arr = np.asarray(pose_scores, dtype=float)
+    contact_arr = np.asarray(contact_scores, dtype=float)
+    if pose_arr.shape != contact_arr.shape:
+        raise ValueError(
+            f"PoseScore shape {pose_arr.shape} does not match "
+            f"ContactScore shape {contact_arr.shape}."
+        )
+    return pose_arr - 5.0 * contact_arr
+
+
+def get_contact_score(
+    structure_file: str | Path,
+    trajectory_file: str | Path,
+    lig_resname: str,
+) -> NDArray[np.floating]:
+    """Compute the per-frame ContactScore from an OpenBPMD trajectory.
+
+    Counts native heavy-atom contacts within ``3.5 A`` between the ligand and
+    protein atoms initially within ``5.0 A`` of the ligand, normalized by the
+    mean contact count over the first tenth of the trajectory and capped at 1.0.
+
+    Parameters
+    ----------
+    structure_file : str or Path
+        Centered equilibrated system PDB file used to start the simulation.
+    trajectory_file : str or Path
+        OpenBPMD trajectory file (e.g. ``trj.dcd``).
+    lig_resname : str
+        Residue name of the biased ligand.
+
+    Returns
+    -------
+    ndarray
+        ContactScore for every frame after frame 0.
+    """
+    struct_path = _require_file(structure_file, "Structure file")
+    traj_path = _require_file(trajectory_file, "Trajectory file")
+
+    u = mda.Universe(str(struct_path), str(traj_path))
 
     sel_donor = f"resname {lig_resname} and not name *H*"
-    sel_acceptor = f"protein and not name H* and \
-                     around 5 resname {lig_resname}"
+    sel_acceptor = f"protein and not name H* and around 5 resname {lig_resname}"
 
-    # reference groups (first frame of the trajectory, but you could also use
-    # a separate PDB, eg crystal structure)
     a_donors = u.select_atoms(sel_donor)
+    if len(a_donors) == 0:
+        raise ValueError(
+            f"No ligand heavy atoms found for resname '{lig_resname}' "
+            f"in '{struct_path}'."
+        )
     a_acceptors = u.select_atoms(sel_acceptor)
 
-    cont_analysis = contacts.Contacts(u, select=(sel_donor, sel_acceptor),
-                                      refgroup=(a_donors, a_acceptors),
-                                      radius=3.5)
-
+    cont_analysis = contacts.Contacts(
+        u,
+        select=(sel_donor, sel_acceptor),
+        refgroup=(a_donors, a_acceptors),
+        radius=3.5,
+    )
     cont_analysis.run()
+
     timeseries = (
         cont_analysis.results.timeseries
-        if hasattr(cont_analysis, 'results')
+        if hasattr(cont_analysis, "results")
         else cont_analysis.timeseries
     )
-    # Normalize by average contacts in the first tenth of the trajectory
-    # (first 1 ns of a 10 ns run)
+    # Normalize by average contacts in the first tenth of the trajectory.
     frame_idx_first_tenth = max(2, int(len(timeseries) / 10))
     first_tenth_mean = np.mean(timeseries[1:frame_idx_first_tenth, 1])
     if first_tenth_mean == 0:
@@ -151,125 +155,153 @@ def get_contact_score(structure_file, trajectory_file, lig_resname):
     else:
         normed_contacts = timeseries[1:, 1] / first_tenth_mean
     contact_scores = np.where(normed_contacts > 1, 1, normed_contacts)
-
     return contact_scores
 
 
-def get_pose_score(structure_file, trajectory_file, lig_resname):
-    """A function the gets the PoseScore (ligand RMSD) from an OpenBPMD
-    trajectory.
+def get_pose_score(
+    structure_file: str | Path,
+    trajectory_file: str | Path,
+    lig_resname: str,
+) -> NDArray[np.floating]:
+    """Compute the per-frame PoseScore (backbone-aligned ligand RMSD in Angstroms).
 
     Parameters
     ----------
-    'structure_file : str
-        The name of the centred equilibrated system
-        PDB file that was used to start the OpenBPMD simulation.
-    trajectory_file : str
-        The name of the OpenBPMD trajectory file.
+    structure_file : str or Path
+        Centered equilibrated system PDB file used to start the simulation.
+    trajectory_file : str or Path
+        OpenBPMD trajectory file (e.g. ``trj.dcd``).
     lig_resname : str
-        Residue name of the ligand that was biased.
+        Residue name of the biased ligand.
 
     Returns
     -------
-    pose_scores : np.array
-        PoseScore for every frame of the trajectory.
+    ndarray
+        PoseScore (in Angstroms) for every frame after frame 0.
     """
-    # Load an MDA universe with the trajectory
-    u = mda.Universe(structure_file, trajectory_file)
-    # Align each frame using the backbone as a reference
-    # Calculate the RMSD of ligand heavy atoms
-    r = rms.RMSD(u, select='backbone',
-                 groupselections=[f'resname {lig_resname} and not name H*'],
-                 ref_frame=0).run()
-    # Get the PoseScores as np.array
-    rmsd_results = r.results.rmsd if hasattr(r, 'results') else r.rmsd
-    pose_scores = rmsd_results[1:, -1]
+    struct_path = _require_file(structure_file, "Structure file")
+    traj_path = _require_file(trajectory_file, "Trajectory file")
 
-    return pose_scores
+    u = mda.Universe(str(struct_path), str(traj_path))
+    lig_sel = f"resname {lig_resname} and not name H*"
+    if len(u.select_atoms(lig_sel)) == 0:
+        raise ValueError(
+            f"No ligand heavy atoms found for resname '{lig_resname}' "
+            f"in '{struct_path}'."
+        )
+
+    r = rms.RMSD(
+        u,
+        select="backbone",
+        groupselections=[lig_sel],
+        ref_frame=0,
+    ).run()
+
+    rmsd_results = r.results.rmsd if hasattr(r, "results") else r.rmsd
+    return rmsd_results[1:, -1]
 
 
-def plot_all_reps(run_dir, save_fig=False, sim_time=10):
-    """
-    A function that plots the OpenBPMD scores from all repeats it can find in a 
-    directory provided.
+def analyze_replica(
+    structure_file: str | Path,
+    trajectory_file: str | Path,
+    lig_resname: str,
+    out_csv: str | Path | None = None,
+) -> pd.DataFrame:
+    """Compute per-frame PoseScore, ContactScore, and CompScore for one replica.
+
     Parameters
     ----------
-    run_dir : str
-        Path to the directory with 'rep_*' from a OpenBPMD run.
-    save_fig : str or bool, optional
-        If you want to save the plot, provide a path and/or name for the file.
-    sim_time : float, optional
-        Total simulation length in ns for the x-axis (default: 10).
+    structure_file : str or Path
+        Centered equilibrated PDB file.
+    trajectory_file : str or Path
+        Production trajectory file (``trj.dcd``).
+    lig_resname : str
+        Ligand residue name.
+    out_csv : str or Path, optional
+        If provided, write the scores DataFrame to this CSV path.
+
+    Returns
+    -------
+    pandas.DataFrame
+        DataFrame with columns ``['CompScore', 'PoseScore', 'ContactScore']``.
     """
-    
-    pose_name = os.path.basename(os.path.normpath(run_dir))
-    rep_dirs = sorted(glob.glob(os.path.join(run_dir,'rep_*')))
-    if not rep_dirs:
-        raise Exception(f"No rep_* found in '{run_dir}'")
-    
-    dfs = [pd.read_csv(os.path.join(rep_dir, 'bpm_results.csv'))
-           for rep_dir in rep_dirs]
-    n_reps = len(dfs)
-    n_frames = min(len(df) for df in dfs)
+    pose_scores = get_pose_score(structure_file, trajectory_file, lig_resname)
+    contact_scores = get_contact_score(structure_file, trajectory_file, lig_resname)
+    comp_scores = compute_comp_score(pose_scores, contact_scores)
 
-    CompScores = np.zeros((n_reps, n_frames))
-    PoseScores = np.zeros((n_reps, n_frames))
-    ContactScores = np.zeros((n_reps, n_frames))
+    df = pd.DataFrame(
+        {
+            "CompScore": comp_scores,
+            "PoseScore": pose_scores,
+            "ContactScore": contact_scores,
+        }
+    )
+    if out_csv is not None:
+        out_path = Path(out_csv)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out_path, index=False)
+        logger.info("Wrote per-replica scores to '%s'", out_path)
+    return df
 
-    # Fill those matrices with the scores from each repeat
-    for idx, df in enumerate(dfs):
-        CompScores[idx] = df['CompScore'].values[:n_frames]
-        PoseScores[idx] = df['PoseScore'].values[:n_frames]
-        ContactScores[idx] = df['ContactScore'].values[:n_frames]
 
-    # Average out the scores from all of the repeats,
-    # giving a mean of the scores at each frame of the trajectory
-    averagedCompScore = np.mean(CompScores, axis=0)
-    averagedPoseScore = np.mean(PoseScores, axis=0)
-    averagedContactScore = np.mean(ContactScores, axis=0)
-    # Get the standard deviation for each score
-    CompScore_stddev = np.std(CompScores, axis=0)
-    PoseScore_stddev = np.std(PoseScores, axis=0)
-    ContactScore_stddev = np.std(ContactScores, axis=0)
-    
-    # An array of time steps for plotting the x axis
-    time_sequence = np.linspace(0, sim_time, n_frames)
+def collect_results(in_dir: str | Path, out_dir: str | Path) -> pd.DataFrame:
+    """Aggregate time-resolved replica scores over the final fifth of each trajectory.
 
-    fig, (ax1, ax2, ax3) = plt.subplots(nrows=1, ncols=3,
-                                        figsize = (13,4))
-    fig.suptitle(f'Results for {pose_name}, {n_reps} repeats')
-    
-    ax1.set_title('CompScore')
-    ax1.plot(time_sequence,averagedCompScore, color='blue')
-    # Visualise the standard deviation of CompScore at each frame
-    ax1.fill_between(time_sequence, averagedCompScore-CompScore_stddev,
-                     averagedCompScore+CompScore_stddev, 
-                     color='blue', alpha=0.3, lw=0)
-    ax1.set_xlabel('time(ns)')
-    ax1.set_ylabel('CompScore')
-    ax1.set_ylim(-6,6)
+    Reads ``rep_*/bpm_results.csv`` under ``in_dir``, takes the final 20% of frames
+    from each replica, computes the overall mean and standard deviation, and writes
+    ``results.csv`` into ``out_dir``.
 
-    ax2.set_title('PoseScore')
-    ax2.plot(time_sequence, averagedPoseScore,color='darkorange')
-    ax2.fill_between(time_sequence, averagedPoseScore-PoseScore_stddev,
-                     averagedPoseScore+PoseScore_stddev, 
-                     color='darkorange', alpha=0.3, lw=0)
-    ax2.set_xlabel('time(ns)')
-    ax2.set_ylabel('PoseScore')
-    ax2.set_ylim(0,5)
+    Parameters
+    ----------
+    in_dir : str or Path
+        Directory containing ``rep_*`` subdirectories.
+    out_dir : str or Path
+        Directory where ``results.csv`` will be written.
 
-    ax3.set_title('ContactScore')
-    ax3.plot(time_sequence, averagedContactScore,color='green')
-    ax3.fill_between(time_sequence, averagedContactScore-ContactScore_stddev,
-                     averagedContactScore+ContactScore_stddev, 
-                     color='green', alpha=0.3, lw=0)
-    ax3.set_xlabel('time(ns)')
-    ax3.set_ylabel('ContactScore')
-    ax3.set_ylim(-0.1,1.1)
-    
-    plt.tight_layout()
-    if save_fig:
-        plt.savefig(save_fig, dpi=150)
-    plt.show()
+    Returns
+    -------
+    pandas.DataFrame
+        Single-row summary DataFrame rounded to 3 decimal places.
+    """
+    rep_dirs = find_replica_dirs(in_dir)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
 
-    return None
+    comp_list: list[NDArray[np.floating]] = []
+    contact_list: list[NDArray[np.floating]] = []
+    pose_list: list[NDArray[np.floating]] = []
+
+    for rep_dir in rep_dirs:
+        csv_path = _require_file(
+            rep_dir / BPM_RESULTS_FILENAME, f"Replica results CSV in '{rep_dir}'"
+        )
+        df = pd.read_csv(csv_path)
+        if df.empty:
+            raise ValueError(f"Replica results CSV is empty: '{csv_path}'")
+        final_fifth = max(1, round(len(df["CompScore"].values) / 5))
+        comp_list.append(df["CompScore"].values[-final_fifth:])
+        contact_list.append(df["ContactScore"].values[-final_fifth:])
+        pose_list.append(df["PoseScore"].values[-final_fifth:])
+
+    comp_vals = np.concatenate(comp_list)
+    pose_vals = np.concatenate(pose_list)
+    contact_vals = np.concatenate(contact_list)
+
+    summary = {
+        "CompScore": [float(np.mean(comp_vals))],
+        "CompScoreSD": [float(np.std(comp_vals))],
+        "PoseScore": [float(np.mean(pose_vals))],
+        "PoseScoreSD": [float(np.std(pose_vals))],
+        "ContactScore": [float(np.mean(contact_vals))],
+        "ContactScoreSD": [float(np.std(contact_vals))],
+    }
+
+    results_df = pd.DataFrame(data=summary).round(3)
+    results_csv = out_path / SUMMARY_RESULTS_FILENAME
+    results_df.to_csv(results_csv, index=False)
+    logger.info("Wrote pose summary scores to '%s'", results_csv)
+    return results_df
+
+
+# Backward-compatible re-exports for callers importing plotting helpers from analysis.
+from openbpmd.plotting import plot_all_reps, single_rep_plot  # noqa: E402, F401

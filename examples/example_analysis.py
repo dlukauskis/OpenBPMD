@@ -14,10 +14,7 @@ import os
 import glob
 import numpy as np
 import pandas as pd
-# temp fix before the scripts are in the python path
-import sys
-sys.path.append("../openbpmd")
-from analysis import *
+from openbpmd.analysis import plot_all_reps, single_rep_plot
 
 
 # Let's start by looking at one replica.
