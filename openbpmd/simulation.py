@@ -1,14 +1,14 @@
 # OpenMM
 try:
-    from simtk.openmm import *
-    from simtk.openmm.app import *
-    from simtk.unit import *
-    from simtk.openmm.app.metadynamics import *
-except ImportError or ModuleNotFoundError:
     from openmm import *
     from openmm.app import *
     from openmm.unit import *
     from openmm.app.metadynamics import *
+except (ImportError, ModuleNotFoundError):
+    from simtk.openmm import *
+    from simtk.openmm.app import *
+    from simtk.unit import *
+    from simtk.openmm.app.metadynamics import *
 
 # The rest
 import numpy as np
@@ -70,9 +70,9 @@ def minimize(
 
     # Write out the minimized system to use w/ MDAnalysis
     positions = simulation.context.getState(getPositions=True).getPositions()
-    out_file = os.path.join(out_dir,min_file_name)
-    PDBFile.writeFile(simulation.topology, positions,
-                      open(out_file, 'w'))
+    out_file = os.path.join(out_dir, min_file_name)
+    with open(out_file, 'w') as f:
+        PDBFile.writeFile(simulation.topology, positions, f)
 
     return None
 
@@ -168,9 +168,9 @@ def equilibrate(
     # we don't want to write the dummy atoms, so we only
     # write the positions of atoms up to the first dummy atom index
     relevant_positions = all_positions[:dummyIndex[0]]
-    out_file = os.path.join(out_dir,eq_file_name)
-    PDBFile.writeFile(sim.topology, relevant_positions,
-                      open(out_file, 'w'))
+    out_file = os.path.join(out_dir, eq_file_name)
+    with open(out_file, 'w') as f:
+        PDBFile.writeFile(sim.topology, relevant_positions, f)
 
     return None
 
@@ -184,7 +184,7 @@ def produce(
 
     Writes a 'trj.dcd', 'COLVAR.npy', 'bias_*.npy' and 'sim_log.csv' files
     during the metadynamics simulation in the '{out_dir}/rep_{idx}' directory.
-    After the simulation is done, it analyses the trajectories and writes a
+    After the simulation is done, the trajectories are analysed and written to a
     'bpm_results.csv' file with time-resolved PoseScore and ContactScore.
 
     Parameters

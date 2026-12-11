@@ -68,8 +68,7 @@ def main(args):
     args.hill_height : float, default=0.3
         Size of the metadynamical hill, in kcal/mol.
     """
-    if not os.path.isdir(f'{args.output}'):
-        os.mkdir(f'{args.output}')
+    os.makedirs(args.output, exist_ok=True)
 
     # Minimize
     min_file_name = 'minimized_system.pdb'
@@ -102,10 +101,9 @@ def main(args):
     # Run NREPS number of production simulations
     for idx in range(0, args.nreps):
         rep_dir = os.path.join(args.output,f'rep_{idx}')
-        if not os.path.isdir(rep_dir):
-            os.mkdir(rep_dir)
+        os.makedirs(rep_dir, exist_ok=True)
 
-        if os.path.isfile(os.path.join(rep_dir,'bpmd_results.csv')):
+        if os.path.isfile(os.path.join(rep_dir,'bpm_results.csv')):
             continue
         
         openbpmd.simulation.produce(
@@ -124,18 +122,14 @@ def main(args):
         )
 
         # Calculate the CompScore at every frame
-        CompScoreArr = np.zeros(99)
-        for index in range(ContactScoreArr.shape[0]):
-            ContactScore, PoseScore = ContactScoreArr[index], PoseScoreArr[index]
-            CompScore = PoseScore - 5 * ContactScore
-            CompScoreArr[index] = CompScore
+        CompScoreArr = PoseScoreArr - 5 * ContactScoreArr
 
         Scores = np.stack((CompScoreArr, PoseScoreArr, ContactScoreArr), axis=-1)
 
         # Save a DataFrame to CSV
         df = pd.DataFrame(Scores, columns=['CompScore', 'PoseScore',
                                            'ContactScore'])
-        df.to_csv(os.path.join(rep_dir,'bpmd_results.csv'), index=False)
+        df.to_csv(os.path.join(rep_dir,'bpm_results.csv'), index=False)
                 
     openbpmd.analysis.collect_results(args.output, args.output)
 
